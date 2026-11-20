@@ -145,7 +145,7 @@ class ClockDeltaEstimator:
     restarted server or simulation).
     """
 
-    def __init__(self, window: int = 2000, refit_every: int = 50):
+    def __init__(self, window: int = 10, refit_every: int = 1):
         if window < 2 or refit_every < 1:
             raise ValueError("ClockDeltaEstimator needs a window of at least 2 and refit_every >= 1.")
         self._window = window

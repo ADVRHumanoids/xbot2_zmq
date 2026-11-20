@@ -52,7 +52,7 @@ def parse_args():
         description="Print the robot state at a fixed rate. Read-only: no command is ever sent.")
     parser.add_argument("--duration", type=float, default=0.0,
                         help="How long to keep reading the state [s]. Zero or negative means run until Ctrl+C.")
-    parser.add_argument("--rate", type=float, default=10.0,
+    parser.add_argument("--rate", type=float, default=100.0,
                         help="State printing rate [Hz].")
     parser.add_argument("--protocol", choices=("tcp", "ipc"), default="tcp",
                         help="Transport used to reach the xbot2 server.")
@@ -100,6 +100,11 @@ if __name__ == "__main__":
             print(f"IMU linear acceleration: {client.getImuLinearAcceleration()}")
             print(f"gravity direction (IMU frame): {grav_dir}")
             print(f"gravity angle: {np.rad2deg(grav_angle)} deg")
+            print(f"estimated server time = {client.get_server_time():.3f}s")
+            print(f"last server time = {client._last_msg_stamp:.3f}s")
+            print(f"age estmate = {client.get_state_age_estimate():.3f}s")
+            print(f"clock delta = {client._delta_estimator._offset:.3f}s")
+            print(f"clock rate = {client._delta_estimator._rate:.3f}x")
             time.sleep(period)
     except KeyboardInterrupt:
         print("Interrupted, exiting.")
