@@ -585,6 +585,12 @@ class XbotZmqClient:
         state message has been received yet, so the server time cannot be estimated."""
         self._delta_estimator.sleep_server_time(seconds)
 
+    def get_server_rate(self) -> float:
+        """Estimate of the server's clock rate, in server seconds per second of time.monotonic():
+        1 on a robot, the real-time factor when XBot2 runs on a simulated clock. 1 until the
+        rate can be fitted, from the second state message on."""
+        return self._delta_estimator.rate
+
     def get_state_age_estimate(self):
         """Get the age of the last received robot state message in seconds of the server's
         clock (simulation seconds when the server runs on a simulated clock). Returns None if no
