@@ -1,8 +1,13 @@
 #include "zmq_io.h"
+#include <xbot2/context/context.h>
 #include <time.h>
 #include <cstdint>
 #include <atomic>
 #include <chrono>
+
+// The service thread blocks in recv() at most this long before re-checking
+// whether it has to exit.
+static constexpr int SERVICE_RECV_TIMEOUT_MS = 100;
 
 uint64_t monotonic_ns() {
     struct timespec ts;
@@ -142,11 +147,46 @@ bool ZmqIO::on_initialize()
 
     jinfo("Binding REP socket to {}", service_bind_addr);
     req_resp_socket = std::make_unique<zmq::socket_t>(*context, ZMQ_REP);
+    req_resp_socket->set(zmq::sockopt::rcvtimeo, SERVICE_RECV_TIMEOUT_MS);
+    req_resp_socket->set(zmq::sockopt::linger, 0);
     req_resp_socket->bind(service_bind_addr);
 
     _safety_flag = Hal::JointSafety::get_shared_safety_flag();
 
+    _urdf = _robot->getUrdfString();
+    _srdf = _robot->getSrdfString();
+    _joint_names = getStateJointNames();
+    _imu_names.clear();
+    for(auto [name, imu] : _robot->getImu())
+        _imu_names.push_back(name);
+
+    // From here on req_resp_socket belongs to the service thread.
+    _service_run = true;
+    _service_thread = std::make_unique<XBot::thread>(&ZmqIO::service_loop, this);
+
     return true;
+}
+
+void ZmqIO::on_close()
+{
+    stop_service_thread();
+}
+
+ZmqIO::~ZmqIO()
+{
+    // The sockets and the context are destroyed after this body, so the
+    // service thread is gone before its socket is.
+    stop_service_thread();
+}
+
+void ZmqIO::stop_service_thread()
+{
+    _service_run = false;
+    if(_service_thread)
+    {
+        _service_thread->join();
+        _service_thread.reset();
+    }
 }
 
 void ZmqIO::getJointPosition(Eigen::Ref<Eigen::VectorXd> out) const
@@ -306,169 +346,230 @@ void ZmqIO::publish_state()
 
     std::vector<uint8_t> raw_msg = build_state_msg_raw(imu_names, joints_state, joints_num, imus_state);
     raw_publisher->send(zmq::buffer(raw_msg), zmq::send_flags::none);
-    _last_state_publish_ns = monotonic_ns(); // consumed by the 'health' service (state freshness)
+    _last_state_publish_ns.store(monotonic_ns(), std::memory_order_relaxed); // consumed by the 'status' service (state freshness)
 }
 
-void ZmqIO::handle_request_response()
+/**
+ * Body of the service thread: serves the REP socket until stop_service_thread().
+ * Every handler runs here, so YAML parsing and the blocking xbot2 calls
+ * (getPluginState, JointSafety::enable_filter) never stall run().
+ */
+void ZmqIO::service_loop()
 {
-    zmq::message_t request;
+    XBot::this_thread::set_name("zmq_io_service");
 
-    if (req_resp_socket->recv(request, zmq::recv_flags::dontwait)) 
+    // Per-thread journal: the plugin's own journal belongs to the plugin thread.
+    Journal& j = Context().journal();
+
+    while(_service_run.load())
     {
-        // request string
-        std::string req_str(static_cast<char*>(request.data()), request.size());
-
-        // parse it as yaml
-        YAML::Node req_yaml = YAML::Load(req_str);
-
-        // prepare response
-        YAML::Node resp_yaml;
-        resp_yaml["success"] = false;
-        resp_yaml["message"] = "";
-
-        // get mandatory 'type' field from request
-        std::string req_type;
-        if(req_yaml["type"] && req_yaml["type"].IsScalar()) 
+        zmq::message_t request;
+        try
         {
-            req_type = req_yaml["type"].as<std::string>();
+            // Empty result on SERVICE_RECV_TIMEOUT_MS, so _service_run is re-checked.
+            if(!req_resp_socket->recv(request, zmq::recv_flags::none))
+                continue;
         }
-        else 
+        catch(const zmq::error_t& e)
         {
-            req_type = "";
+            if(e.num() == ETERM)
+                break;
+            j.jerror("service socket recv failed: {}", e.what());
+            continue;
         }
 
-        if(req_type.empty()) 
+        const std::string resp_str = handle_request(
+            std::string(static_cast<const char*>(request.data()), request.size()), j);
+
+        try
         {
-            jerror("missing 'type' field in request");
-            resp_yaml["message"] = "missing 'type' field in request";
+            req_resp_socket->send(zmq::buffer(resp_str), zmq::send_flags::none);
         }
-        else if (req_type == "urdf") {
-            resp_yaml["success"] = true;
-            resp_yaml["data"] = _robot->getUrdfString();
-        }
-        else if(req_type == "srdf") {
-            resp_yaml["success"] = true;
-            resp_yaml["data"] = _robot->getSrdfString();
-        }
-        else if(req_type == "joint_names") {
-            resp_yaml["success"] = true;
-            resp_yaml["data"] = getStateJointNames();
-        }
-        else if(req_type == "imu_names") {
-            resp_yaml["success"] = true;
-            std::vector<std::string> imu_names;
-            for(auto [name, imu] : _robot->getImu())
-                imu_names.push_back(name);
-            resp_yaml["data"] = imu_names;
-        }
-        else if(req_type == "set_filter_frequency_hz")
+        catch(const zmq::error_t& e)
         {
-            bool enabled = false;
-            double cutoff_hz = 0.0;
-            if(req_yaml["enabled"] && req_yaml["enabled"].IsScalar()) {
-                enabled = req_yaml["enabled"].as<bool>();
-            } else {
-                resp_yaml["message"] = "missing or invalid 'enabled' field";
-                req_resp_socket->send(zmq::buffer(YAML::Dump(resp_yaml)), zmq::send_flags::none);
-                return;
-            }
-            if(req_yaml["cutoff_hz"] && req_yaml["cutoff_hz"].IsScalar()) {
-                cutoff_hz = req_yaml["cutoff_hz"].as<double>();
-            } else {
-                resp_yaml["message"] = "missing or invalid 'cutoff_hz' field";
-                req_resp_socket->send(zmq::buffer(YAML::Dump(resp_yaml)), zmq::send_flags::none);
-                return;
-            }
-            resp_yaml["success"] = Hal::JointSafety::enable_filter(enabled, cutoff_hz);
+            j.jerror("service socket send failed: {}", e.what());
         }
-        else if(req_type == "plugin_status")
-        {
-            std::string plugin_name;
-            if(req_yaml["plugin"] && req_yaml["plugin"].IsScalar()) {
-                plugin_name = req_yaml["plugin"].as<std::string>();
-            } else {
-                resp_yaml["message"] = "missing or invalid 'plugin' field";
-                req_resp_socket->send(zmq::buffer(YAML::Dump(resp_yaml)), zmq::send_flags::none);
-                return;
-            }
-            Runnable::State plugin_state;
-            const bool status_ok = getPluginState(plugin_name, plugin_state);
-            resp_yaml["success"] = status_ok;
-            if(status_ok)
-            {
-                resp_yaml["data"]["state"] = Runnable::StateAsString(plugin_state);
-            }
-            else
-            {
-                resp_yaml["message"] = "failed to read plugin state for '" + plugin_name + "'";
-            }
-        }
-        else if(req_type == "plugin_command")
-        {
-            // NEUTERED: a ZMQ client must not have authority to start/stop/abort RT plugins.
-            // The request parsing is kept and the original dispatch is left commented out for
-            // reference; the handler performs no action and always reports failure.
-            std::string plugin_name;
-            std::string command_name;
-            if(req_yaml["plugin"] && req_yaml["plugin"].IsScalar()) {
-                plugin_name = req_yaml["plugin"].as<std::string>();
-            } else {
-                resp_yaml["message"] = "missing or invalid 'plugin' field";
-                req_resp_socket->send(zmq::buffer(YAML::Dump(resp_yaml)), zmq::send_flags::none);
-                return;
-            }
-            if(req_yaml["command"] && req_yaml["command"].IsScalar()) {
-                command_name = req_yaml["command"].as<std::string>();
-            } else {
-                resp_yaml["message"] = "missing or invalid 'command' field";
-                req_resp_socket->send(zmq::buffer(YAML::Dump(resp_yaml)), zmq::send_flags::none);
-                return;
-            }
-            // Runnable::Command command;
-            // if(command_name == "start")      command = Runnable::Command::Start;
-            // else if(command_name == "stop")  command = Runnable::Command::Stop;
-            // else if(command_name == "abort") command = Runnable::Command::Abort;
-            // else { invalid command }
-            // const bool command_ok = sendCommand(plugin_name, command);
-            resp_yaml["success"] = false;
-            resp_yaml["message"] = "plugin_command is not permitted from the ZMQ client";
-        }
-        else if(req_type == "safety_restore")
-        {
-            // NEUTERED: a ZMQ client must not have authority to clear a latched joint-safety
-            // trigger; that must be an explicit, local operator action. Handler kept for reference
-            // with the actual restore commented out.
-            // const bool restore_ok = Hal::JointSafety::restore();
-            resp_yaml["success"] = false;
-            resp_yaml["message"] = "safety_restore is not permitted from the ZMQ client";
-        }
-        else if(req_type == "status")
-        {
-            // Single liveness + safety report. Folds in what the removed 'safety_status' service
-            // returned. Every field here has a consumer in the adarl adapters (safety_triggered,
-            // zmq_io_state{,_ok}, state_last_publish_age_s) plus the safety detail
-            // (safety_enabled / filter_enabled / filter_cutoff_hz).
-            uint64_t now_ns = monotonic_ns();
-            auto safety_status = Hal::JointSafety::status();
-            Runnable::State plugin_state;
-            const bool plugin_state_ok = getPluginState("zmq_io", plugin_state);
-            auto state_pub_age = static_cast<double>(now_ns - _last_state_publish_ns);
-            resp_yaml["success"] = true;
-            resp_yaml["data"]["zmq_io_state_ok"] = plugin_state_ok;
-            resp_yaml["data"]["zmq_io_state"] = plugin_state_ok ? Runnable::StateAsString(plugin_state) : std::string();
-            resp_yaml["data"]["safety_enabled"] = safety_status.safety_enabled;
-            resp_yaml["data"]["filter_enabled"] = safety_status.filter_enabled;
-            resp_yaml["data"]["filter_cutoff_hz"] = safety_status.cutoff_hz;
-            resp_yaml["data"]["safety_triggered"] = _safety_flag && _safety_flag->load(std::memory_order_relaxed);
-            resp_yaml["data"]["state_last_publish_age_s"] = _last_state_publish_ns > 0 ? state_pub_age * 1e-9 : -1.0;
-        }
-        else {
-            jerror("unknown request type: {}", req_type);
-            resp_yaml["message"] = "unknown request type: " + req_type;
-        }
-        std::string resp_str = YAML::Dump(resp_yaml);
-        req_resp_socket->send(zmq::buffer(resp_str), zmq::send_flags::none);
     }
+}
+
+namespace {
+
+/**
+ * Reads the mandatory scalar field 'key' of a request into 'out'.
+ * On failure sets resp["message"] and returns false.
+ */
+template <typename T>
+bool read_field(const YAML::Node& req, const char* key, T& out, YAML::Node& resp)
+{
+    if(req[key] && req[key].IsScalar())
+    {
+        out = req[key].as<T>();
+        return true;
+    }
+    resp["message"] = "missing or invalid '" + std::string(key) + "' field";
+    return false;
+}
+
+}
+
+/**
+ * Parses a YAML request, dispatches it on its mandatory 'type' field and
+ * returns the YAML reply. Never throws: any exception becomes a failure reply,
+ * so the REP socket always gets its reply.
+ */
+std::string ZmqIO::handle_request(const std::string& req_str, Journal& j)
+{
+    using Handler = void (ZmqIO::*)(const YAML::Node&, YAML::Node&);
+    static const std::map<std::string, Handler> handlers = {
+        {"urdf",                    &ZmqIO::srv_urdf},
+        {"srdf",                    &ZmqIO::srv_srdf},
+        {"joint_names",             &ZmqIO::srv_joint_names},
+        {"imu_names",               &ZmqIO::srv_imu_names},
+        {"set_filter_frequency_hz", &ZmqIO::srv_set_filter_frequency_hz},
+        {"plugin_status",           &ZmqIO::srv_plugin_status},
+        {"plugin_command",          &ZmqIO::srv_plugin_command},
+        {"safety_restore",          &ZmqIO::srv_safety_restore},
+        {"status",                  &ZmqIO::srv_status},
+    };
+
+    try
+    {
+        const YAML::Node req = YAML::Load(req_str);
+
+        YAML::Node resp;
+        resp["success"] = false;
+        resp["message"] = "";
+
+        std::string req_type;
+        if(req["type"] && req["type"].IsScalar())
+            req_type = req["type"].as<std::string>();
+
+        if(req_type.empty())
+        {
+            j.jerror("missing 'type' field in request");
+            resp["message"] = "missing 'type' field in request";
+        }
+        else if(auto it = handlers.find(req_type); it != handlers.end())
+        {
+            (this->*(it->second))(req, resp);
+        }
+        else
+        {
+            j.jerror("unknown request type: {}", req_type);
+            resp["message"] = "unknown request type: " + req_type;
+        }
+
+        return YAML::Dump(resp);
+    }
+    catch(const std::exception& e)
+    {
+        j.jerror("exception while handling request: {}", e.what());
+        YAML::Node err;
+        err["success"] = false;
+        err["message"] = std::string("exception while handling request: ") + e.what();
+        return YAML::Dump(err);
+    }
+}
+
+void ZmqIO::srv_urdf(const YAML::Node&, YAML::Node& resp)
+{
+    resp["success"] = true;
+    resp["data"] = _urdf;
+}
+
+void ZmqIO::srv_srdf(const YAML::Node&, YAML::Node& resp)
+{
+    resp["success"] = true;
+    resp["data"] = _srdf;
+}
+
+void ZmqIO::srv_joint_names(const YAML::Node&, YAML::Node& resp)
+{
+    resp["success"] = true;
+    resp["data"] = _joint_names;
+}
+
+void ZmqIO::srv_imu_names(const YAML::Node&, YAML::Node& resp)
+{
+    resp["success"] = true;
+    resp["data"] = _imu_names;
+}
+
+void ZmqIO::srv_set_filter_frequency_hz(const YAML::Node& req, YAML::Node& resp)
+{
+    bool enabled = false;
+    double cutoff_hz = 0.0;
+    if(!read_field(req, "enabled", enabled, resp) ||
+       !read_field(req, "cutoff_hz", cutoff_hz, resp))
+        return;
+    resp["success"] = Hal::JointSafety::enable_filter(enabled, cutoff_hz);
+}
+
+void ZmqIO::srv_plugin_status(const YAML::Node& req, YAML::Node& resp)
+{
+    std::string plugin_name;
+    if(!read_field(req, "plugin", plugin_name, resp))
+        return;
+    Runnable::State plugin_state;
+    const bool status_ok = getPluginState(plugin_name, plugin_state);
+    resp["success"] = status_ok;
+    if(status_ok)
+        resp["data"]["state"] = Runnable::StateAsString(plugin_state);
+    else
+        resp["message"] = "failed to read plugin state for '" + plugin_name + "'";
+}
+
+void ZmqIO::srv_plugin_command(const YAML::Node& req, YAML::Node& resp)
+{
+    // NEUTERED: a ZMQ client must not have authority to start/stop/abort RT plugins.
+    // The request parsing is kept and the original dispatch is left commented out for
+    // reference; the handler performs no action and always reports failure.
+    std::string plugin_name;
+    std::string command_name;
+    if(!read_field(req, "plugin", plugin_name, resp) ||
+       !read_field(req, "command", command_name, resp))
+        return;
+    // Runnable::Command command;
+    // if(command_name == "start")      command = Runnable::Command::Start;
+    // else if(command_name == "stop")  command = Runnable::Command::Stop;
+    // else if(command_name == "abort") command = Runnable::Command::Abort;
+    // else { invalid command }
+    // const bool command_ok = sendCommand(plugin_name, command);
+    resp["success"] = false;
+    resp["message"] = "plugin_command is not permitted from the ZMQ client";
+}
+
+void ZmqIO::srv_safety_restore(const YAML::Node&, YAML::Node& resp)
+{
+    // NEUTERED: a ZMQ client must not have authority to clear a latched joint-safety
+    // trigger; that must be an explicit, local operator action. Handler kept for reference
+    // with the actual restore commented out.
+    // const bool restore_ok = Hal::JointSafety::restore();
+    resp["success"] = false;
+    resp["message"] = "safety_restore is not permitted from the ZMQ client";
+}
+
+void ZmqIO::srv_status(const YAML::Node&, YAML::Node& resp)
+{
+    // Single liveness + safety report. Folds in what the removed 'safety_status' service
+    // returned. Every field here has a consumer in the adarl adapters (safety_triggered,
+    // zmq_io_state{,_ok}, state_last_publish_age_s) plus the safety detail
+    // (safety_enabled / filter_enabled / filter_cutoff_hz).
+    // The publish stamp is read before now_ns, so the age is never negative.
+    const uint64_t last_publish_ns = _last_state_publish_ns.load(std::memory_order_relaxed);
+    const uint64_t now_ns = monotonic_ns();
+    auto safety_status = Hal::JointSafety::status();
+    Runnable::State plugin_state;
+    const bool plugin_state_ok = getPluginState("zmq_io", plugin_state);
+    resp["success"] = true;
+    resp["data"]["zmq_io_state_ok"] = plugin_state_ok;
+    resp["data"]["zmq_io_state"] = plugin_state_ok ? Runnable::StateAsString(plugin_state) : std::string();
+    resp["data"]["safety_enabled"] = safety_status.safety_enabled;
+    resp["data"]["filter_enabled"] = safety_status.filter_enabled;
+    resp["data"]["filter_cutoff_hz"] = safety_status.cutoff_hz;
+    resp["data"]["safety_triggered"] = _safety_flag && _safety_flag->load(std::memory_order_relaxed);
+    resp["data"]["state_last_publish_age_s"] = last_publish_ns > 0
+        ? static_cast<double>(now_ns - last_publish_ns) * 1e-9 : -1.0;
 }
 
 void ZmqIO::readToMat(const std::string& data_str, Eigen::Ref<Eigen::MatrixXd> out, 
@@ -692,7 +793,7 @@ void ZmqIO::run()
 
     publish_state();
 
-    handle_request_response();
+    // Requests are served by _service_thread (service_loop).
 }
 
 
