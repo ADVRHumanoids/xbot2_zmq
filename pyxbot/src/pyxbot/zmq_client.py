@@ -228,6 +228,96 @@ class ClockDeltaEstimator:
         return self.server_time(now) - server_stamp
 
 
+TRAJ_RECORD_GROUPS = ("joint", "motor", "filtered_references", "commanded", "temperature")
+"""Recording groups of a trajectory. Per joint, in this order:
+joint: measured pos, vel, eff; motor: motor pos, vel, torque; filtered_references: references
+after the xbot2 safety filter, pos, vel, eff, stiffness, damping; commanded: what the trajectory
+commanded that tick, pos, vel, eff, stiffness, damping; temperature: motor, board."""
+
+TRAJ_FINAL_STATES = ("success", "aborted", "preempted", "cancelled", "rejected")
+"""States of an ended trajectory, whose result can be fetched."""
+
+
+class TrajectoryRecord():
+    """Result of an ended trajectory, from XbotZmqClient.fetch_trajectory_result().
+
+    Attributes
+    ----------
+    id, state, reason : int, str, str
+        The trajectory id, its final state (one of TRAJ_FINAL_STATES) and why it ended that
+        way ("" for success).
+    ticks, overruns : int
+        Control ticks executed, and ticks that came more than 1.5 periods after the previous one.
+    truncated : bool
+        The recording buffer filled up before the end.
+    start_time : float
+        Server stamp of the first tick, on the clock of the state messages (-1 if it never started).
+    elapsed, duration : float
+        Seconds executed, and seconds the trajectory lasts.
+    joint_names : list[str]
+    record : list[str]
+        Recorded groups.
+    columns_per_joint : list[str]
+        Recorded quantities of each joint, as "group/quantity" (e.g. "joint/pos").
+    time : np.ndarray
+        (T,) seconds from the start of each recorded tick.
+    data : np.ndarray | None
+        (T, N, C) recording, C = len(columns_per_joint); None if nothing was requested.
+    """
+
+    def __init__(self, header : dict, blob : bytes | None):
+        self.id = int(header["id"])
+        self.state = header["state"]
+        self.reason = header.get("reason", "") or ""
+        self.ticks = int(header.get("ticks", 0))
+        self.overruns = int(header.get("overruns", 0))
+        self.truncated = bool(header.get("truncated", False))
+        self.start_time = float(header.get("start_time", -1.0))
+        self.elapsed = float(header.get("elapsed", 0.0))
+        self.duration = float(header.get("duration", 0.0))
+        self.joint_names = list(header.get("joint_names", []))
+        self.record = list(header.get("record", []) or [])
+        self.columns_per_joint = list(header.get("columns_per_joint", []) or [])
+        n_samples = int(header.get("n_samples", 0))
+        n_joints = len(self.joint_names)
+        n_cols = len(self.columns_per_joint)
+        if n_samples > 0:
+            if blob is None:
+                raise RuntimeError(f"trajectory {self.id}: {n_samples} samples announced but no recording received")
+            arr = np.frombuffer(blob, dtype=np.float64).reshape(n_samples, 1 + n_joints * n_cols)
+            self.time = arr[:, 0].copy()
+            self.data = arr[:, 1:].reshape(n_samples, n_joints, n_cols).copy()
+        else:
+            self.time = np.zeros(0)
+            self.data = np.zeros((0, n_joints, n_cols)) if n_cols > 0 else None
+
+    def get(self, column : str, joint : str | None = None) -> np.ndarray:
+        """Recorded values of one quantity.
+
+        Parameters
+        ----------
+        column : str
+            "group/quantity", one of columns_per_joint, e.g. "commanded/pos".
+        joint : str | None
+            A joint name, or None for all joints.
+
+        Returns
+        -------
+        np.ndarray
+            (T,) for one joint, (T, N) for all joints in joint_names order.
+        """
+        if self.data is None or column not in self.columns_per_joint:
+            raise KeyError(f"'{column}' was not recorded (recorded: {self.columns_per_joint})")
+        c = self.columns_per_joint.index(column)
+        if joint is None:
+            return self.data[:, :, c]
+        return self.data[:, self.joint_names.index(joint), c]
+
+    def __repr__(self) -> str:
+        return (f"TrajectoryRecord(id={self.id}, state='{self.state}', reason='{self.reason}', ticks={self.ticks}, "
+                f"overruns={self.overruns}, samples={len(self.time)}, record={self.record})")
+
+
 class XbotZmqClient:
     """ZMQ-based client for communicating with an xbot2 robot.
 
@@ -444,6 +534,156 @@ class XbotZmqClient:
     def get_joint_names(self):
         """Return the ordered list of joint names as known to the server."""
         return self._joint_names.copy()
+
+    def _send_multipart_request(self, request : dict, blobs : Sequence[bytes] = (),
+                                timeout_s : float = 5.0) -> tuple[dict, list[bytes]]:
+        """Like _send_request, with binary frames after the YAML request and in the reply."""
+        if self._request_reply_url is None:
+            self._resolve_urls()
+        socket = self._context.socket(zmq.REQ)
+        timeout_ms = max(1, int(timeout_s * 1000))
+        socket.setsockopt(zmq.LINGER, 0)
+        socket.setsockopt(zmq.RCVTIMEO, timeout_ms)
+        socket.setsockopt(zmq.SNDTIMEO, timeout_ms)
+        try:
+            socket.connect(self._request_reply_url)
+            socket.send_multipart([yaml.dump(request).encode()] + [bytes(b) for b in blobs])
+            frames = socket.recv_multipart()
+            response = yaml.safe_load(frames[0]) or {}
+            return response, frames[1:]
+        finally:
+            socket.close()
+
+    def _request_multipart(self, request : dict, blobs : Sequence[bytes] = (),
+                           timeout_s : float = 5.0) -> tuple[dict, list[bytes]]:
+        response, frames = self._send_multipart_request(request, blobs, timeout_s=timeout_s)
+        if not response.get("success", False):
+            raise RuntimeError(response.get("message", f"request failed: {request['type']}"))
+        return response.get("data"), frames
+
+    def submit_trajectory(self, times, pvesd, joint_names : Sequence[str], ctrl_mode,
+                          interp : str = "zoh", record : Sequence[str] = (), policy : str = "reject",
+                          start_tolerance : float | None = None, timeout_s : float = 5.0) -> int:
+        """Submit a timed trajectory to be executed by the server control loop.
+
+        Parameters
+        ----------
+        times : array-like
+            (W,) seconds from the start of each waypoint, non-decreasing, >= 0. The trajectory
+            ends at times[-1].
+        pvesd : array-like
+            (W, N, 5) per waypoint and joint: position, velocity, effort, stiffness, damping.
+        joint_names : Sequence[str]
+            The N commanded joints.
+        ctrl_mode : int | Sequence[int]
+            Xbot2 control mode bitmask, one for all joints or one per joint.
+        interp : str
+            'zoh' (each waypoint held until the next) or 'linear'.
+        record : Sequence[str]
+            Groups to record at every tick, from TRAJ_RECORD_GROUPS; empty for no recording.
+        policy : str
+            What to do if a trajectory is running: 'reject' (refuse), 'preempt' (replace it,
+            dropping the queue) or 'queue' (run after the queued ones; its first waypoint must
+            match the last waypoint of the previous one within start_tolerance).
+        start_tolerance : float | None
+            Max distance [rad] of the first waypoint, when it starts, from each joint's reference:
+            the position reference zmq_io sets, while it commands the joint (streamed commands or
+            a trajectory, until the 1 s command timeout releases it); otherwise the position
+            reference the robot reports (pos_ref), or the measured position if the reported
+            stiffness is 0. None for the server default (traj_start_tolerance).
+
+        Returns
+        -------
+        int
+            The trajectory id. Raises RuntimeError if the server refuses it.
+        """
+        times = np.asarray(times, dtype=np.float64).reshape(-1)
+        pvesd = np.asarray(pvesd, dtype=np.float64)
+        joint_names = list(joint_names)
+        n_wp, n_joints = len(times), len(joint_names)
+        if pvesd.shape != (n_wp, n_joints, 5):
+            raise ValueError(f"pvesd must have shape (W, N, 5) = ({n_wp}, {n_joints}, 5), got {pvesd.shape}")
+        if np.isscalar(ctrl_mode):
+            ctrl_mode = [int(ctrl_mode)] * n_joints
+        ctrl_mode = [int(c) for c in ctrl_mode]
+        if len(ctrl_mode) != n_joints:
+            raise ValueError(f"ctrl_mode must have one entry per joint ({n_joints}), got {len(ctrl_mode)}")
+        for g in record:
+            if g not in TRAJ_RECORD_GROUPS:
+                raise ValueError(f"unknown record group '{g}', expected one of {TRAJ_RECORD_GROUPS}")
+        request = {"type": "traj_submit",
+                   "joint_names": joint_names,
+                   "ctrl_mode": ctrl_mode,
+                   "n_waypoints": n_wp,
+                   "interp": interp,
+                   "record": list(record),
+                   "policy": policy}
+        if start_tolerance is not None:
+            request["start_tolerance"] = float(start_tolerance)
+        blob = np.ascontiguousarray(np.column_stack([times, pvesd.reshape(n_wp, 5 * n_joints)])).tobytes()
+        data, _ = self._request_multipart(request, [blob], timeout_s=timeout_s)
+        return int(data["id"])
+
+    def get_trajectory_status(self, traj_id : int | None = None, timeout_s : float = 1.0) -> dict:
+        """State of a trajectory: {'id', 'state', ...}, state one of 'queued', 'running',
+        'evicted' or TRAJ_FINAL_STATES. Without traj_id: {'running': {...} or None, 'queue': [ids],
+        'ended': [ids not yet fetched], 'recording_mb_in_use'}."""
+        request = {"type": "traj_status"}
+        if traj_id is not None:
+            request["id"] = int(traj_id)
+        data, _ = self._request_multipart(request, timeout_s=timeout_s)
+        return data
+
+    def fetch_trajectory_result(self, traj_id : int, timeout_s : float = 10.0) -> TrajectoryRecord:
+        """Result and recording of an ended trajectory. The server drops it once fetched."""
+        data, frames = self._request_multipart({"type": "traj_fetch", "id": int(traj_id)}, timeout_s=timeout_s)
+        return TrajectoryRecord(data, frames[0] if frames else None)
+
+    def cancel_trajectory(self, traj_id : int | str = "all", timeout_s : float = 1.0) -> int:
+        """Cancel a running or queued trajectory, or 'all'. A cancelled running trajectory leaves
+        the joints holding their current position reference (no reference jump), with zero
+        velocity and effort references.
+        Returns the number of cancelled trajectories."""
+        request = {"type": "traj_cancel", "id": "all" if traj_id == "all" else int(traj_id)}
+        data, _ = self._request_multipart(request, timeout_s=timeout_s)
+        return int(data["cancelled"])
+
+    def execute_trajectory(self, times, pvesd, joint_names : Sequence[str], ctrl_mode,
+                           interp : str = "zoh", record : Sequence[str] = (), policy : str = "reject",
+                           start_tolerance : float | None = None, wait : bool = True,
+                           timeout_s : float | None = None, poll_period_s : float = 0.02) -> TrajectoryRecord | int:
+        """Submit a trajectory (see submit_trajectory) and, with wait, poll its status until it
+        ends, then fetch its result.
+
+        Parameters
+        ----------
+        wait : bool
+            If False, return the id right after submitting.
+        timeout_s : float | None
+            Max total wait; None waits indefinitely. On timeout a TimeoutError is raised and the
+            trajectory is NOT cancelled.
+        poll_period_s : float
+            Interval between status requests.
+
+        Returns
+        -------
+        TrajectoryRecord | int
+            The result, or the id if not wait.
+        """
+        traj_id = self.submit_trajectory(times, pvesd, joint_names, ctrl_mode, interp=interp, record=record,
+                                         policy=policy, start_tolerance=start_tolerance)
+        if not wait:
+            return traj_id
+        t0 = time.monotonic()
+        while True:
+            state = self.get_trajectory_status(traj_id)["state"]
+            if state in TRAJ_FINAL_STATES:
+                return self.fetch_trajectory_result(traj_id)
+            if state == "evicted":
+                raise RuntimeError(f"trajectory {traj_id} was dropped by the server before being fetched")
+            if timeout_s is not None and time.monotonic() - t0 > timeout_s:
+                raise TimeoutError(f"trajectory {traj_id} still '{state}' after {timeout_s} s (not cancelled)")
+            time.sleep(poll_period_s)
 
     def _extract_arrs_raw(self, msg : bytes):
         """ Extracts state data from a raw bytes message, which should follow the following format:

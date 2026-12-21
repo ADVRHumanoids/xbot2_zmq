@@ -160,11 +160,29 @@ bool ZmqIO::on_initialize()
     for(auto [name, imu] : _robot->getImu())
         _imu_names.push_back(name);
 
+    if(!traj_init())
+        return false;
+
     // From here on req_resp_socket belongs to the service thread.
     _service_run = true;
     _service_thread = std::make_unique<XBot::thread>(&ZmqIO::service_loop, this);
 
     return true;
+}
+
+void ZmqIO::on_stop()
+{
+    // A trajectory must not outlive the plugin's control of the robot.
+    traj_end_all(TrajReason::PluginStopped);
+    traj_flush_ended_blocking();
+    std::fill(_ts_commanded.begin(), _ts_commanded.end(), 0);
+}
+
+void ZmqIO::on_abort()
+{
+    traj_end_all(TrajReason::PluginStopped);
+    traj_flush_ended_blocking();
+    std::fill(_ts_commanded.begin(), _ts_commanded.end(), 0);
 }
 
 void ZmqIO::on_close()
@@ -248,6 +266,17 @@ std::vector<std::string> ZmqIO::getStateJointNames() const
 }
 
 /**
+ * Current time on the clock of the state stamps (see build_state_msg_raw), in seconds.
+ */
+double ZmqIO::state_stamp_now() const
+{
+    const auto stamp_ns = _stamp_on_steady_clock
+        ? chrono::steady_clock::now().time_since_epoch().count()
+        : chrono::system_clock::now().time_since_epoch().count();
+    return stamp_ns * 1e-9;
+}
+
+/**
  * Builds a raw state message string from the provided data. The output is structured as follows:
  * - All data is in 64-bit double precision for floating-point values and 32-bit integers for integer values.
  * - First integer is the sequence number (seq).
@@ -274,10 +303,7 @@ std::vector<uint8_t> ZmqIO::build_state_msg_raw(std::vector<std::string> imu_nam
     Eigen::Matrix<DoubleType, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor> imus_state_rm = imus_state;
 
     IntType seq_val = static_cast<IntType>(seq++);
-    const auto stamp_ns = _stamp_on_steady_clock
-        ? chrono::steady_clock::now().time_since_epoch().count()
-        : chrono::system_clock::now().time_since_epoch().count();
-    DoubleType stamp = stamp_ns * 1e-9;
+    DoubleType stamp = state_stamp_now();
     IntType imus_num = static_cast<IntType>(imu_names.size());
     IntType joints_num_val = static_cast<IntType>(joints_num);
 
@@ -363,12 +389,22 @@ void ZmqIO::service_loop()
 
     while(_service_run.load())
     {
-        zmq::message_t request;
+        // frame 0: yaml request; further frames: binary payloads (e.g. traj_submit waypoints)
+        Blobs frames;
         try
         {
+            zmq::message_t first;
             // Empty result on SERVICE_RECV_TIMEOUT_MS, so _service_run is re-checked.
-            if(!req_resp_socket->recv(request, zmq::recv_flags::none))
+            if(!req_resp_socket->recv(first, zmq::recv_flags::none))
                 continue;
+            frames.push_back(std::move(first));
+            // the frames of a multipart message arrive together
+            while(req_resp_socket->get(zmq::sockopt::rcvmore))
+            {
+                zmq::message_t part;
+                (void) req_resp_socket->recv(part, zmq::recv_flags::none);
+                frames.push_back(std::move(part));
+            }
         }
         catch(const zmq::error_t& e)
         {
@@ -378,12 +414,18 @@ void ZmqIO::service_loop()
             continue;
         }
 
-        const std::string resp_str = handle_request(
-            std::string(static_cast<const char*>(request.data()), request.size()), j);
+        Blobs out_blobs;
+        const std::string resp_str = handle_request(frames, j, out_blobs);
 
         try
         {
-            req_resp_socket->send(zmq::buffer(resp_str), zmq::send_flags::none);
+            req_resp_socket->send(zmq::buffer(resp_str),
+                                  out_blobs.empty() ? zmq::send_flags::none : zmq::send_flags::sndmore);
+            for(size_t i = 0; i < out_blobs.size(); ++i)
+            {
+                req_resp_socket->send(out_blobs[i],
+                                      i + 1 < out_blobs.size() ? zmq::send_flags::sndmore : zmq::send_flags::none);
+            }
         }
         catch(const zmq::error_t& e)
         {
@@ -413,12 +455,20 @@ bool read_field(const YAML::Node& req, const char* key, T& out, YAML::Node& resp
 }
 
 /**
- * Parses a YAML request, dispatches it on its mandatory 'type' field and
- * returns the YAML reply. Never throws: any exception becomes a failure reply,
- * so the REP socket always gets its reply.
+ * Parses a YAML request (frame 0), dispatches it on its mandatory 'type' field and
+ * returns the YAML reply; binary reply frames, if any, go in out_blobs. Never throws:
+ * any exception becomes a failure reply, so the REP socket always gets its reply.
  */
-std::string ZmqIO::handle_request(const std::string& req_str, Journal& j)
+std::string ZmqIO::handle_request(const Blobs& frames, Journal& j, Blobs& out_blobs)
 {
+    using BlobHandler = void (ZmqIO::*)(const YAML::Node&, const Blobs&, YAML::Node&, Blobs&);
+    static const std::map<std::string, BlobHandler> blob_handlers = {
+        {"traj_submit", &ZmqIO::srv_traj_submit},
+        {"traj_status", &ZmqIO::srv_traj_status},
+        {"traj_fetch",  &ZmqIO::srv_traj_fetch},
+        {"traj_cancel", &ZmqIO::srv_traj_cancel},
+    };
+
     using Handler = void (ZmqIO::*)(const YAML::Node&, YAML::Node&);
     static const std::map<std::string, Handler> handlers = {
         {"urdf",                    &ZmqIO::srv_urdf},
@@ -434,7 +484,8 @@ std::string ZmqIO::handle_request(const std::string& req_str, Journal& j)
 
     try
     {
-        const YAML::Node req = YAML::Load(req_str);
+        const YAML::Node req = YAML::Load(
+            std::string(static_cast<const char*>(frames.at(0).data()), frames.at(0).size()));
 
         YAML::Node resp;
         resp["success"] = false;
@@ -453,6 +504,13 @@ std::string ZmqIO::handle_request(const std::string& req_str, Journal& j)
         {
             (this->*(it->second))(req, resp);
         }
+        else if(auto bit = blob_handlers.find(req_type); bit != blob_handlers.end())
+        {
+            Blobs in_blobs;
+            for(size_t i = 1; i < frames.size(); ++i)
+                in_blobs.emplace_back(frames[i].data(), frames[i].size());
+            (this->*(bit->second))(req, in_blobs, resp, out_blobs);
+        }
         else
         {
             j.jerror("unknown request type: {}", req_type);
@@ -464,6 +522,7 @@ std::string ZmqIO::handle_request(const std::string& req_str, Journal& j)
     catch(const std::exception& e)
     {
         j.jerror("exception while handling request: {}", e.what());
+        out_blobs.clear();
         YAML::Node err;
         err["success"] = false;
         err["message"] = std::string("exception while handling request: ") + e.what();
@@ -758,6 +817,7 @@ void ZmqIO::recv_cmd_v3()
                     j->setStiffness(Eigen::Scalard(joint_cmd_vec[3]));
                     j->setDamping(Eigen::Scalard(joint_cmd_vec[4]));
                     j->setControlMode(static_cast<ControlMode::Type>(joints_ctrl_vec[0]));
+                    _ts_commanded[_nv_offset + joint_ids[i]] = 1;
                 }
 
                 cmd_timeout = chrono::steady_clock::now() + 1s;
@@ -781,6 +841,7 @@ void ZmqIO::recv_cmd_v3()
         _robot->releaseResources();
         cmd_timeout = decltype(cmd_timeout)();
         cmd_consecutive_steps = 0;
+        std::fill(_ts_commanded.begin(), _ts_commanded.end(), 0);
     }
 
 }
@@ -789,7 +850,9 @@ void ZmqIO::recv_cmd_v3()
 
 void ZmqIO::run()
 {
-    recv_cmd_v3();
+    // A running trajectory owns the robot: streamed commands are ignored meanwhile.
+    if(!traj_tick())
+        recv_cmd_v3();
 
     publish_state();
 

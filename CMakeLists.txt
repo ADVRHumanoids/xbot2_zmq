@@ -14,7 +14,7 @@ if(BUILD_SERVER)
 
 
     ##
-    add_xbot2_plugin(zmq_io src/zmq_io.cpp)
+    add_xbot2_plugin(zmq_io src/zmq_io.cpp src/zmq_io_trajectory.cpp)
 
     target_link_libraries(zmq_io
         PRIVATE
