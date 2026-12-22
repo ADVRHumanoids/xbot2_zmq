@@ -123,7 +123,7 @@ XBot::Hal::ZmqDeviceContainer::ZmqDeviceContainer(std::vector<DeviceInfo> devinf
     {
         DeviceInfo dinfo;
         dinfo.name = jname;
-        dinfo.type = "joint_zmq";
+        dinfo.type = "zmq_hal";
         dinfo.id = -1;
         auto dev = std::make_shared<JointDriver>(dinfo, params);
         addDevice(dev);
