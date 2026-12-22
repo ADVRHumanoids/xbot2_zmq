@@ -171,7 +171,7 @@ XBot::Hal::ZmqDeviceContainer::ZmqDeviceContainer(std::vector<DeviceInfo> devinf
             chrono::simulated_clock::set_time(std::chrono::nanoseconds(int64_t(time*1e9)));
 
             // set response
-            _recv_yaml.set_value(response);
+            _recv_yaml.set_value(std::make_shared<YAML::Node>(response));
         }
 
         chrono::simulated_clock::enable_sim_time(false);
@@ -187,8 +187,9 @@ bool XBot::Hal::ZmqDeviceContainer::sense_all()
         return false;
     }
 
-    YAML::Node response;
-    _recv_yaml.get_value(response);
+    std::shared_ptr<YAML::Node> state;
+    _recv_yaml.get_value(state);
+    const YAML::Node& response = *state;
     _recv_yaml.clear();
 
     auto type = response["type"].as<std::string>();

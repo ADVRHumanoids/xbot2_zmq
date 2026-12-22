@@ -5,6 +5,7 @@
 #include <xbot2/hal/dev_joint.h>
 #include <xbot2/ipc/pipe.h>
 #include <sys/un.h>
+#include <memory>
 
 
 namespace XBot {
@@ -59,7 +60,8 @@ public:
 
 private:
 
-    struct YamlParameter : public Parameter<YAML::Node>
+    // pointer: assigning a YAML::Node merges its memory into the old one, which is never freed
+    struct YamlParameter : public Parameter<std::shared_ptr<YAML::Node>>
     {
         YamlParameter(const std::string& name):
             Parameter(name)
